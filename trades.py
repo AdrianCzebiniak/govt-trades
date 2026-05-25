@@ -52,10 +52,19 @@ try:
             return kwargs
 
         def get(self, url, **kw):
-            return self._s.get(url, **self._fix(kw))
+            r = self._s.get(url, **self._fix(kw))
+            r.raise_for_status = lambda: self._raise(r)
+            return r
 
         def post(self, url, **kw):
-            return self._s.post(url, **self._fix(kw))
+            r = self._s.post(url, **self._fix(kw))
+            r.raise_for_status = lambda: self._raise(r)
+            return r
+
+        @staticmethod
+        def _raise(r):
+            if r.status_code >= 400:
+                raise requests.HTTPError(f"HTTP {r.status_code}", response=r)
 
     _TLS_CLIENT_AVAILABLE = True
 except ImportError:
@@ -473,19 +482,21 @@ def _browse_senate_cookies() -> dict | None:
 
 def _senate_setup_session():
     """Establish an efdsearch.senate.gov session that has accepted the prohibition agreement."""
-    # Use tls_client when available (mimics browser TLS fingerprint)
-    if _TLS_CLIENT_AVAILABLE:
-        sess = _TLSSession()
-    else:
-        sess = requests.Session()
-    sess.headers.update(BROWSER_HEADERS)
-
-    # Inject Cloudflare-cleared cookies from browse session if available
+    # Try browse-injected cookies first; Cloudflare is already cleared, so plain
+    # requests.Session() works and avoids tls_client's missing raise_for_status.
     browse_cookies = _browse_senate_cookies()
     if browse_cookies:
         print("INFO: Using browse session cookies for Senate eFD.", file=sys.stderr)
+        sess = requests.Session()
+        sess.headers.update(BROWSER_HEADERS)
         for name, value in browse_cookies.items():
             sess.cookies.set(name, value, domain="efdsearch.senate.gov", path="/")
+    elif _TLS_CLIENT_AVAILABLE:
+        sess = _TLSSession()
+        sess.headers.update(BROWSER_HEADERS)
+    else:
+        sess = requests.Session()
+        sess.headers.update(BROWSER_HEADERS)
 
     # GET home page — picks up csrftoken cookie and the form's csrfmiddlewaretoken
     r1 = sess.get(SENATE_SEARCH_HOME, timeout=20, headers={
