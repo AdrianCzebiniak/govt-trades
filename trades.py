@@ -65,8 +65,18 @@ HEADERS = {"User-Agent": "govt-trades-cli/1.0 (public research; not commercial)"
 BROWSER_HEADERS = {
     "User-Agent": (
         "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
-        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
-    )
+        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/148.0.0.0 Safari/537.36"
+    ),
+    "Accept": (
+        "text/html,application/xhtml+xml,application/xml;"
+        "q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,"
+        "application/signed-exchange;v=b3;q=0.7"
+    ),
+    "Accept-Language": "en-US,en;q=0.9",
+    "sec-ch-ua": '"Chromium";v="148", "Google Chrome";v="148", "Not/A)Brand";v="99"',
+    "sec-ch-ua-mobile": "?0",
+    "sec-ch-ua-platform": '"macOS"',
+    "Upgrade-Insecure-Requests": "1",
 }
 
 # browse CLI binary — used to extract Cloudflare-cleared session cookies
@@ -463,32 +473,50 @@ def _browse_senate_cookies() -> dict | None:
 
 def _senate_setup_session():
     """Establish an efdsearch.senate.gov session that has accepted the prohibition agreement."""
-    cookies = _browse_senate_cookies()
-    if cookies:
-        print("INFO: Using browse session cookies for Senate eFD.", file=sys.stderr)
-        sess = requests.Session()
-        sess.headers.update(BROWSER_HEADERS)
-        for name, value in cookies.items():
-            sess.cookies.set(name, value, domain="efdsearch.senate.gov", path="/")
-        return sess
-
-    # Fall back to direct HTTP setup (may fail if Cloudflare blocks the IP)
+    # Use tls_client when available (mimics browser TLS fingerprint)
     if _TLS_CLIENT_AVAILABLE:
         sess = _TLSSession()
     else:
         sess = requests.Session()
     sess.headers.update(BROWSER_HEADERS)
-    r1 = sess.get(SENATE_SEARCH_HOME, timeout=20)
+
+    # Inject Cloudflare-cleared cookies from browse session if available
+    browse_cookies = _browse_senate_cookies()
+    if browse_cookies:
+        print("INFO: Using browse session cookies for Senate eFD.", file=sys.stderr)
+        for name, value in browse_cookies.items():
+            sess.cookies.set(name, value, domain="efdsearch.senate.gov", path="/")
+
+    # GET home page — picks up csrftoken cookie and the form's csrfmiddlewaretoken
+    r1 = sess.get(SENATE_SEARCH_HOME, timeout=20, headers={
+        "Sec-Fetch-Dest": "document",
+        "Sec-Fetch-Mode": "navigate",
+        "Sec-Fetch-Site": "none",
+        "Sec-Fetch-User": "?1",
+    })
     r1.raise_for_status()
-    csrf = sess.cookies.get("csrftoken", "")
+
+    # The form token is NOT the same as the csrftoken cookie — parse it from the HTML
+    m = re.search(r'name="csrfmiddlewaretoken"\s+value="([^"]+)"', r1.text)
+    if not m:
+        m = re.search(r'csrfmiddlewaretoken[^>]+value="([^"]+)"', r1.text)
+    form_csrf = m.group(1) if m else sess.cookies.get("csrftoken", "")
+
+    # POST the agreement — mirrors exactly what the browser sends
     sess.post(
         SENATE_SEARCH_HOME,
-        data={"csrfmiddlewaretoken": csrf, "prohibition_agreement": "1"},
+        data={"prohibition_agreement": "1", "csrfmiddlewaretoken": form_csrf},
         timeout=20,
         allow_redirects=True,
-        headers={"Referer": SENATE_SEARCH_HOME},
+        headers={
+            "Origin": "https://efdsearch.senate.gov",
+            "Referer": SENATE_SEARCH_HOME,
+            "Sec-Fetch-Dest": "document",
+            "Sec-Fetch-Mode": "navigate",
+            "Sec-Fetch-Site": "same-origin",
+            "Sec-Fetch-User": "?1",
+        },
     )
-    sess.get("https://efdsearch.senate.gov/search/", timeout=20)
     time.sleep(1)
     return sess
 
@@ -531,6 +559,9 @@ def _senate_search_ptrs(sess: requests.Session, start: date, end: date) -> list[
                 "Accept": "application/json, text/javascript, */*; q=0.01",
                 "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
                 "Origin": "https://efdsearch.senate.gov",
+                "Sec-Fetch-Dest": "empty",
+                "Sec-Fetch-Mode": "cors",
+                "Sec-Fetch-Site": "same-origin",
             },
         )
         resp.raise_for_status()
