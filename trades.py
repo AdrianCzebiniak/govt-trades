@@ -537,9 +537,14 @@ def _senate_search_ptrs(sess: requests.Session, start: date, end: date) -> list[
 
     Returns a list of dicts with: uuid, filer_name, state, office, disclosure_date.
     Paginates automatically until all records are retrieved.
+
+    Row format (5 cols): first_name | last_name | name+title | link_html | date
+    report_types/filer_types must be integer arrays without quotes; string arrays cause 503.
+    Dates must include time component: MM/DD/YYYY HH:MM:SS.
     """
-    start_str = start.strftime("%m/%d/%Y")
-    end_str = end.strftime("%m/%d/%Y")
+    # Server requires time component on dates; bare MM/DD/YYYY triggers a 503
+    start_str = start.strftime("%m/%d/%Y 00:00:00")
+    end_str = end.strftime("%m/%d/%Y 23:59:59")
     csrf = sess.cookies.get("csrftoken", "")
     ptrs = []
     offset = 0
@@ -552,8 +557,8 @@ def _senate_search_ptrs(sess: requests.Session, start: date, end: date) -> list[
                 "draw": str(offset // page_size + 1),
                 "start": str(offset),
                 "length": str(page_size),
-                "report_types": '["11"]',   # 11 = PTR
-                "filer_types": '["1"]',      # 1  = Senator
+                "report_types": "[11]",   # integers (not strings) — server rejects ["11"]
+                "filer_types": "[1]",     # 1 = Senator; integers required
                 "submitted_start_date": start_str,
                 "submitted_end_date": end_str,
                 "candidate_state": "",
@@ -579,21 +584,26 @@ def _senate_search_ptrs(sess: requests.Session, start: date, end: date) -> list[
         data = resp.json()
 
         for row in data.get("data", []):
-            # Row format: [filer_cell_html, state_html, date_str, report_type_html, action_html]
-            filer_html = row[0] if row else ""
-            uuid_match = re.search(r"/search/view/ptr/([^/\"']+)/", filer_html)
+            # Columns: [first_name, last_name, name_and_title, link_html, date_str]
+            if len(row) < 5:
+                continue
+            link_html = row[3]
+            uuid_match = re.search(r"/search/view/ptr/([^/\"']+)/", link_html)
             if not uuid_match:
                 continue
             uuid = uuid_match.group(1)
-            filer_name = re.sub(r"<[^>]+>", "", filer_html).strip()
-            state_html = row[1] if len(row) > 1 else ""
-            state = re.sub(r"<[^>]+>", "", state_html).strip()
-            disc_date = normalize_date((row[2] if len(row) > 2 else "").strip())
+            # Name from col[2]: "Last, First (Senator)" or "Last, First"
+            name_title = re.sub(r"<[^>]+>", "", row[2]).strip()
+            # Extract state from title text if present, otherwise leave empty
+            state_match = re.search(r"\((?:Senator|Representative),?\s*([A-Z]{2})\)", name_title)
+            state = state_match.group(1) if state_match else ""
+            filer_name = re.sub(r"\s*\(.*?\)\s*$", "", name_title).strip()
+            disc_date = normalize_date(row[4].strip())
             ptrs.append({
                 "uuid": uuid,
                 "filer_name": filer_name,
                 "state": state,
-                "office": f"U.S. Senator, {state}",
+                "office": f"U.S. Senator{', ' + state if state else ''}",
                 "disclosure_date": disc_date,
             })
 
